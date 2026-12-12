@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Veredictos de ugr-control-reviewer (un fichero por batch)",
+  "type": "object",
+  "required": ["verdicts"],
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sheet_id", "verdict", "observation"],
+        "properties": {
+          "sheet_id": {"type": "string"},
+          "verdict": {"enum": ["CONSISTENT", "MISALIGNED", "UNCLEAR"],
+                      "description": "CONSISTENT solo si manzanas y linderos de la hoja caen sobre los de la referencia en toda la hoja"},
+          "observation": {"type": "string", "description": "qué se ve y dónde (zona de la hoja, desplazamiento aproximado)"}
+        }
+      }
+    }
+  }
+}

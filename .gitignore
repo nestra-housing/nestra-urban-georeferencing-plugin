@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+runs/
+ugr_work/
+.ugr_scratch/
+_to_delete/
+*.part
+*.tmp

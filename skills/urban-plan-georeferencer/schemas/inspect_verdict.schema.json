@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Veredictos de ugr-sheet-inspector (un fichero por batch)",
+  "type": "object",
+  "required": ["verdicts"],
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sheet_id", "is_map"],
+        "properties": {
+          "sheet_id": {"type": "string"},
+          "is_map": {"type": "boolean", "description": "false si la página no es un plano con cartografía (portada, leyenda suelta, cuadro, perfil)"},
+          "reason": {"type": "string", "description": "obligatorio si is_map es false"},
+          "scale_denominators": {"type": "array", "items": {"type": "integer", "minimum": 100, "maximum": 100000},
+                                 "description": "escalas 1:N impresas, primero la del papel de la lámina"},
+          "scale_quote": {"type": "string", "description": "texto literal del cajetín de donde sale la escala; sin cita la escala se descarta"},
+          "frame_px": {"type": "object", "required": ["x0", "y0", "x1", "y1"],
+                       "properties": {"x0": {"type": "integer"}, "y0": {"type": "integer"}, "x1": {"type": "integer"}, "y1": {"type": "integer"}},
+                       "description": "marco del mapa en píxeles del render (sin cajetín ni leyenda); solo si el detectado está mal"},
+          "category": {"enum": ["qualification", "classification", "management", "height", "heritage", "other"]},
+          "notes": {"type": "string"}
+        }
+      }
+    }
+  }
+}

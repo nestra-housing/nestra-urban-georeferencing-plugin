@@ -1,0 +1,132 @@
+{
+  "user_agent": "nestra-urban-georeferencer/0.1",
+  "http": {
+    "timeout_s": 120
+  },
+  "backend": {
+    "base_url_default": "https://nestra-ai-core-424281012102.europe-southwest1.run.app",
+    "sheet_doc_types": [
+      "urban_plan",
+      "management_plan",
+      "classification_plan",
+      "height",
+      "heritage"
+    ],
+    "routes": {
+      "normatives": "/api/municipalities/{mid}/normatives",
+      "grid": "/api/municipalities/{mid}/urban-plan-grid-distribution",
+      "grid_anchors": "/api/municipalities/{mid}/urban-plan-grid-distribution/urban-plan-documents/{doc}/anchor-points",
+      "page": "/api/municipalities/{mid}/georeferenced-pages/{doc}",
+      "page_anchors": "/api/municipalities/{mid}/georeferenced-pages/{doc}/anchor-points"
+    },
+    "verify_tolerance_m": 1.0
+  },
+  "render": {
+    "target_mm_px": 0.25,
+    "max_megapixels": 40
+  },
+  "search": {
+    "margin_m": 1000,
+    "coarse_mm_px": 1.0,
+    "max_ref_megapixels": 16,
+    "top_k": 5,
+    "max_denominators": 2,
+    "default_denominators": [
+      1000,
+      2000,
+      5000
+    ],
+    "scale_factors": [
+      0.94,
+      0.97,
+      1.0,
+      1.03,
+      1.06
+    ],
+    "rotations_deg": [
+      -1.5,
+      0.0,
+      1.5
+    ],
+    "mid_mm_px": 2.0,
+    "fine_scale_factors": [
+      0.94,
+      0.955,
+      0.97,
+      0.985,
+      1.0,
+      1.015,
+      1.03,
+      1.045,
+      1.06
+    ],
+    "fine_rotations_deg": [
+      -1.5,
+      -0.75,
+      0.0,
+      0.75,
+      1.5
+    ]
+  },
+  "tiles": {
+    "fine_mm_px": 0.5,
+    "passes": [
+      [
+        4,
+        3,
+        12.0
+      ],
+      [
+        5,
+        4,
+        5.0
+      ],
+      [
+        6,
+        5,
+        3.0
+      ]
+    ],
+    "min_score": 0.12,
+    "min_inliers": 6,
+    "inlier_mm": 2.0,
+    "check_radius_mm": 6.0,
+    "min_inliers_first": 4,
+    "center_prior": 0.1
+  },
+  "lattice": {
+    "min_nodes": 9,
+    "min_occupancy": 0.3,
+    "max_rms_px": 1.0,
+    "max_rotation_deg": 0.3,
+    "scale_tolerance": 0.08,
+    "snap_min_m": 2.0,
+    "snap_paper_mm": 2.5
+  },
+  "inventory": {
+    "min_long_side_mm": 400,
+    "ocr_dpi": 200
+  },
+  "gates": {
+    "scale_dev_max": 0.015,
+    "scale_dev_reject": 0.03,
+    "rotation_max_deg": 1.0,
+    "rotation_reject_deg": 3.0,
+    "frame_confidence_min": 0.6,
+    "min_inliers": 10,
+    "min_inlier_ratio": 0.6,
+    "min_spread": 0.5,
+    "residual_max_paper_mm": 2.5,
+    "holdout_max_paper_mm": 3.0,
+    "refcheck_min_tiles": 5,
+    "refcheck_median_paper_mm": 1.5,
+    "refcheck_reject_paper_mm": 4.0,
+    "min_match_score": 0.3,
+    "runner_up_ratio": 0.5,
+    "grid_uniqueness_ratio": 1.15,
+    "duplicate_footprint_iou": 0.6,
+    "affine_above_paper_mm": 1.0,
+    "backend_tolerance_paper_mm": 5.0,
+    "backend_safety": 0.5
+  }
+}

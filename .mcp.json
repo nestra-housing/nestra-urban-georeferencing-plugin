@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "nestra": {
+      "type": "http",
+      "url": "https://nestra-ai-core-424281012102.europe-southwest1.run.app/mcp"
+    }
+  }
+}
