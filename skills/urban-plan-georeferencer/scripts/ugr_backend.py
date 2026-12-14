@@ -1,78 +1,123 @@
 #!/usr/bin/env python3
-"""Backend de Nestra por REST: documentos del municipio, estado del anclaje y envío de anclas.
+"""Backend de Nestra, siempre por MCP.
 
-Rutas (config/pipeline.json -> backend.routes):
-  GET  /api/municipalities/{id}/normatives
-  GET  /api/municipalities/{id}/urban-plan-grid-distribution
-  PUT  /api/municipalities/{id}/urban-plan-grid-distribution/urban-plan-documents/{doc}/anchor-points
-  GET  /api/municipalities/{id}/georeferenced-pages/{doc}?page=N
-  PUT  /api/municipalities/{id}/georeferenced-pages/{doc}/anchor-points?page=N
+Los scripts no hablan con el backend ni manejan credenciales: la sesión autenticada es la
+del conector, y solo el agente puede usarla. El reparto es:
+
+  - el agente llama a la tool y guarda la respuesta TAL CUAL en el fichero que se le indica;
+  - los scripts preparan los argumentos de cada llamada y comprueban cada respuesta.
+
+Tools (servidor MCP `nestra`):
+  get_plan_sheets(municipality_id, categories?, limit?, offset?)
+      hojas de planos subidas, con URL firmada de descarga, hash, ruta y anclajes que ya tienen
+  submit_sheet_anchors(municipality_id, sheets[1..10], dry_run?, replace_manual?)
+      guarda las anclas; el backend elige la ruta (rejilla, alturas o página suelta)
 """
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
 
-from ugr_common import api, load_config, unwrap_mcp
+from ugr_common import read_json, unwrap_mcp
 
-URL_KEYS = ("public_gcs_path", "download_url", "signed_url", "file_url", "url")
+TOOL_LIST = "get_plan_sheets"
+TOOL_SUBMIT = "submit_sheet_anchors"
+MAX_SHEETS_PER_CALL = 10          # límites del contrato del backend (core/schemas/sheet_anchoring.py)
+MIN_POINTS, MAX_POINTS = 4, 12
+PAGE_SIZE = 25
 
 
-def flatten_documents(payload: Any) -> list[dict]:
-    """Documentos de la respuesta de normativas (lista de colecciones con documents[], o lista plana)."""
-    payload = unwrap_mcp(payload)
-    cols = payload if isinstance(payload, list) else (payload.get("normatives") or payload.get("items") or [payload])
-    out = []
-    for col in cols:
-        docs = col.get("documents") if isinstance(col, dict) and "documents" in col else [col]
-        for d in docs or []:
-            if not isinstance(d, dict) or not d.get("id"):
-                continue
-            url = next((d[k] for k in URL_KEYS if isinstance(d.get(k), str) and d[k].startswith("http")), None)
-            out.append({"id": str(d["id"]), "filename": d.get("filename") or d.get("name") or str(d["id"]),
-                        "doc_type": d.get("doc_type"), "other_categories": d.get("other_categories") or [],
-                        "content_hash": (d.get("content_hash") or "").lower() or None, "url": url})
+def pages_dir(run: Path | str) -> Path:
+    return Path(run) / "mcp" / "plan_sheets"
+
+
+def load_plan_sheets(run: Path | str) -> dict:
+    """Junta las respuestas de get_plan_sheets guardadas en RUN/mcp/plan_sheets/*.json."""
+    sheets: dict[str, dict] = {}
+    covered: list[tuple[int, int]] = []
+    total = distribution = municipality_id = None
+    bad = []
+    for f in sorted(pages_dir(run).glob("*.json")):
+        try:
+            raw = unwrap_mcp(read_json(f))
+        except ValueError:
+            bad.append(f.name)
+            continue
+        if not isinstance(raw, dict) or not isinstance(raw.get("sheets"), list) or "total" not in raw:
+            bad.append(f.name)
+            continue
+        total, distribution = int(raw["total"]), raw.get("distribution")
+        municipality_id = raw.get("municipality_id", municipality_id)
+        off = int(raw.get("offset", 0))
+        covered.append((off, off + len(raw["sheets"])))
+        for s in raw["sheets"]:
+            if isinstance(s, dict) and s.get("normative_document_id"):
+                sheets[str(s["normative_document_id"])] = s
+    return {"sheets": list(sheets.values()), "total": total, "distribution": distribution,
+            "municipality_id": municipality_id, "covered": sorted(covered), "unreadable": bad}
+
+
+def next_offset(state: dict) -> int | None:
+    """Primer desplazamiento que falta por leer; None cuando el listado está completo."""
+    if state["total"] is None:
+        return 0
+    pos = 0
+    for a, b in state["covered"]:
+        if a > pos:
+            break
+        pos = max(pos, b)
+    return None if pos >= state["total"] else pos
+
+
+def list_call(run: Path | str, municipality_id: int, offset: int, categories: list[str] | None = None) -> dict:
+    args: dict = {"municipality_id": int(municipality_id), "limit": PAGE_SIZE, "offset": int(offset)}
+    if categories:
+        args["categories"] = sorted(categories)
+    return {"tool": TOOL_LIST, "args": args, "save_response_to": str(pages_dir(run) / f"p{offset:05d}.json")}
+
+
+def sheet_categories(sheet: dict) -> list[str]:
+    return [c for c in [sheet.get("doc_type"), *(sheet.get("other_categories") or [])] if c]
+
+
+def placement_for(sheet: dict, page: int) -> dict | None:
+    return next((p for p in (sheet.get("placements") or []) if int(p.get("page", 0)) == int(page)), None)
+
+
+def sheet_args(payload: dict, content_hash: str) -> dict:
+    """Una hoja tal como la espera submit_sheet_anchors (sin nada que no esté en su contrato)."""
+    points = [{k: p[k] for k in ("pixel_x", "pixel_y", "lat", "lon")} for p in payload["points"]]
+    if not MIN_POINTS <= len(points) <= MAX_POINTS:
+        raise ValueError(f"{payload['sheet_id']}: {len(points)} anclas (el backend admite de {MIN_POINTS} a {MAX_POINTS})")
+    if len(content_hash or "") != 64:
+        raise ValueError(f"{payload['sheet_id']}: falta el sha256 del PDF")
+    out = {"normative_document_id": payload["normative_document_id"], "page": int(payload["page"]), "content_hash": content_hash,
+           "points": points, "map_frame": payload["map_frame"], "use_affine": bool(payload["use_affine"]),
+           "method": str(payload["method"])[:64]}
+    if payload.get("map_scale_denominator"):
+        out["map_scale_denominator"] = int(payload["map_scale_denominator"])
     return out
 
 
-def list_documents(municipality_id: int) -> list[dict]:
-    r = api("GET", load_config()["backend"]["routes"]["normatives"].format(mid=municipality_id))
-    if r.status != 200:
-        raise RuntimeError(f"GET normatives -> HTTP {r.status}: {r.body[:200]!r}")
-    return flatten_documents(r.json())
+def submit_calls(run: Path | str, municipality_id: int, sheets: list[dict], dry_run: bool, replace_manual: bool) -> list[dict]:
+    """Parte las hojas en llamadas de 10 y dice dónde guardar cada respuesta."""
+    base = Path(run) / "mcp" / "submit" / ("dry" if dry_run else "live")
+    calls = []
+    for i in range(0, len(sheets), MAX_SHEETS_PER_CALL):
+        n = i // MAX_SHEETS_PER_CALL + 1
+        calls.append({"tool": TOOL_SUBMIT,
+                      "args": {"municipality_id": int(municipality_id), "sheets": sheets[i:i + MAX_SHEETS_PER_CALL],
+                               "dry_run": bool(dry_run), "replace_manual": bool(replace_manual)},
+                      "call_file": str(base / f"c{n:03d}.call.json"), "save_response_to": str(base / f"c{n:03d}.response.json")})
+    return calls
 
 
-def grid_distribution(municipality_id: int) -> dict | None:
-    """Rejilla de planos del municipio: estado y celdas por documento. None si no existe."""
-    r = api("GET", load_config()["backend"]["routes"]["grid"].format(mid=municipality_id))
-    if r.status == 404:
+def read_submit_response(path: Path | str) -> list[dict] | None:
+    """Resultados por hoja de una respuesta guardada; None si aún no está o no tiene la forma esperada."""
+    p = Path(path)
+    if not p.exists():
         return None
-    if r.status != 200:
-        raise RuntimeError(f"GET grid distribution -> HTTP {r.status}")
-    d = r.json()
-    cells = {}
-    for c in (d.get("grid_cells") or []) + (d.get("anchored_cells") or []):
-        cur = cells.get(str(c["normative_document_id"]))
-        if cur is None or len(c.get("anchor_points") or []) > len(cur.get("anchor_points") or []):
-            cells[str(c["normative_document_id"])] = c
-    return {"id": d.get("id"), "status": d.get("status"), "anchoring_status": d.get("anchoring_status"), "cells": cells}
-
-
-def page_state(municipality_id: int, doc_id: str, page: int) -> dict | None:
-    r = api("GET", load_config()["backend"]["routes"]["page"].format(mid=municipality_id, doc=doc_id) + f"?page={page}")
-    if r.status == 404:
+    try:
+        raw = unwrap_mcp(read_json(p))
+    except ValueError:
         return None
-    if r.status != 200:
-        raise RuntimeError(f"GET georeferenced page -> HTTP {r.status}")
-    return r.json()
-
-
-def submit_page(municipality_id: int, doc_id: str, page: int, payload: dict):
-    body = {"points": payload["points"], "map_frame": payload["map_frame"],
-            "map_scale_denominator": payload["map_scale_denominator"], "use_affine": payload["use_affine"]}
-    return api("PUT", load_config()["backend"]["routes"]["page_anchors"].format(mid=municipality_id, doc=doc_id) + f"?page={page}", body)
-
-
-def submit_grid(municipality_id: int, doc_id: str, payload: dict):
-    body = {"points": [{k: p[k] for k in ("pixel_x", "pixel_y", "lat", "lon")} for p in payload["points"]],
-            "map_frame": payload["map_frame"], "is_map_frame_base": False}
-    return api("PUT", load_config()["backend"]["routes"]["grid_anchors"].format(mid=municipality_id, doc=doc_id), body)
+    return raw["sheets"] if isinstance(raw, dict) and isinstance(raw.get("sheets"), list) else None

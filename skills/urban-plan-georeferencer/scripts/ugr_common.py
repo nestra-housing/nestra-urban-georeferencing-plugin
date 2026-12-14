@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Utilidades comunes del georreferenciador (stdlib, Python 3.9+).
 
-Escritura atómica (.tmp + os.replace), RUN con manifiesto y eventos, HTTP con
-User-Agent honesto (respeta HTTPS_PROXY y SSL_CERT_FILE) y token fuera del plugin.
+Escritura atómica (.tmp + os.replace), RUN con manifiesto y eventos, y HTTP con
+User-Agent honesto (respeta HTTPS_PROXY y SSL_CERT_FILE) solo para descargas públicas o
+firmadas: aquí no hay credenciales ni llamadas autenticadas.
 """
 from __future__ import annotations
 
@@ -28,8 +29,8 @@ EXIT_OK = 0
 EXIT_INPUT = 2      # entrada inválida / falta un fichero o una dependencia
 EXIT_GATE = 3       # un gate de calidad no pasa
 EXIT_PERSIST = 4    # el backend no guardó lo enviado
-EXIT_AUTH = 5       # 401/403 del backend: token ausente o caducado
 EXIT_NOTHING = 10   # no hay nada que hacer (sin hojas, sin aceptadas)
+EXIT_NEED_CALL = 11 # falta una llamada MCP: el agente la hace, guarda la respuesta y repite el comando
 
 SIGNED_URL_KEYS = ("public_gcs_path", "download_url", "signed_url", "image_url", "url")
 _CFG: dict[str, Any] = {}
@@ -204,38 +205,6 @@ def http_download(url: str, dest: Path, headers: dict | None = None, timeout: fl
         return e.code
     os.replace(tmp, dest)
     return status
-
-
-def api_base() -> str:
-    return (os.environ.get("NESTRA_API_BASE_URL") or load_config()["backend"]["base_url_default"]).rstrip("/")
-
-
-def load_token() -> str | None:
-    """Token del backoffice: NESTRA_TOKEN o fichero 0600 fuera de las carpetas conectadas."""
-    tok = os.environ.get("NESTRA_TOKEN")
-    if tok:
-        return tok.strip()
-    path = os.environ.get("NESTRA_TOKEN_FILE") or os.path.expanduser("~/.config/nestra/token")
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip() or None
-    except OSError:
-        return None
-
-
-def api(method: str, path: str, body: Any = None, timeout: float | None = None) -> HttpResult:
-    tok = load_token()
-    if not tok:
-        die("falta el token del backoffice (NESTRA_TOKEN o ~/.config/nestra/token)", EXIT_AUTH)
-    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    r = http_request(api_base() + path, method=method, data=data, headers=headers, timeout=timeout)
-    if r.status in (401, 403):
-        die(f"el backend responde {r.status}: token ausente o caducado", EXIT_AUTH)
-    return r
 
 
 def scrub_signed(obj: Any) -> Any:

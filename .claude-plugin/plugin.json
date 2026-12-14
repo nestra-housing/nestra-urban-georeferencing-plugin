@@ -1,7 +1,7 @@
 {
   "name": "nestra-urban-georeferencing",
-  "version": "0.1.0",
-  "description": "Georreferenciador de planos urbanísticos para Nestra: lee las hojas de planos de un municipio (del backend o de una carpeta), las coloca solas sobre el Catastro (retícula de coordenadas impresa o encaje por teselas), valida cada colocación con gates independientes y envía al backend como anclas solo las que pasan.",
+  "version": "0.3.0",
+  "description": "Georreferenciador de planos urbanísticos para Nestra: toma las hojas de planos que un municipio tiene subidas en el backend (urban_plan, management_plan, classification_plan, height, heritage), las coloca solas sobre el Catastro (retícula de coordenadas impresa o encaje por teselas), valida cada colocación con gates independientes y envía como anclas solo las que pasan. Todo por las tools MCP del conector, sin token.",
   "author": {"name": "Nestra"},
   "repository": "https://github.com/joangoal8/nestra-urban-georeferencing-plugin",
   "keywords": ["nestra", "urbanismo", "planos", "georreferenciación", "anclaje", "catastro", "PGOU", "NNSS", "calificación", "clasificación"]

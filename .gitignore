@@ -8,3 +8,5 @@ ugr_work/
 _to_delete/
 *.part
 *.tmp
+dist/
+*.plugin

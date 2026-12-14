@@ -4,7 +4,6 @@
     "timeout_s": 120
   },
   "backend": {
-    "base_url_default": "https://nestra-ai-core-424281012102.europe-southwest1.run.app",
     "sheet_doc_types": [
       "urban_plan",
       "management_plan",
@@ -12,13 +11,6 @@
       "height",
       "heritage"
     ],
-    "routes": {
-      "normatives": "/api/municipalities/{mid}/normatives",
-      "grid": "/api/municipalities/{mid}/urban-plan-grid-distribution",
-      "grid_anchors": "/api/municipalities/{mid}/urban-plan-grid-distribution/urban-plan-documents/{doc}/anchor-points",
-      "page": "/api/municipalities/{mid}/georeferenced-pages/{doc}",
-      "page_anchors": "/api/municipalities/{mid}/georeferenced-pages/{doc}/anchor-points"
-    },
     "verify_tolerance_m": 1.0
   },
   "render": {

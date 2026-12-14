@@ -153,14 +153,83 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual((len(ref), ref.zone, ref.urban.tolist()), (2, 31, [True, False]))
 
 
-class BackendContractTests(unittest.TestCase):
-    def test_flatten_documents(self):
-        payload = {"content": [{"type": "text", "text": json.dumps([{"id": 1, "documents": [
-            {"id": "aa", "filename": "SEU-05.pdf", "doc_type": "urban_plan", "content_hash": "AB" * 32, "public_gcs_path": "https://x/y"}]}])}]}
-        docs = B.flatten_documents(payload)
-        self.assertEqual(docs[0]["id"], "aa")
-        self.assertEqual(docs[0]["content_hash"], "ab" * 32)
-        self.assertEqual(C.scrub_signed({"documents": docs})["documents"][0]["url"], "<redacted>")
+def _run_dir(td, municipality_id=3556) -> Path:
+    run = Path(td)
+    C.atomic_write_json(run / "municipality.json", {"municipality_id": municipality_id, "ine": "07054", "name": "x"})
+    return run
+
+
+def _quiet(fn, *args):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+        code = fn(*args)
+    return code, (json.loads(buf.getvalue()) if buf.getvalue().strip().startswith("{") else None)
+
+
+def _fake_sheet(i, **over):
+    base = {"normative_document_id": f"00000000-0000-0000-0000-{i:012d}", "filename": f"H-{i:02d}.pdf", "doc_type": "urban_plan",
+            "other_categories": [], "layer_categories": ["qualification"], "content_hash": f"{i:064x}",
+            "download_url": f"https://storage.googleapis.com/bucket/h{i}?X-Goog-Signature=abc", "route": "georeferenced_page", "placements": []}
+    return {**base, **over}
+
+
+class PlanSheetsReadingTests(unittest.TestCase):
+    """Las hojas se leen por MCP: el script pide las páginas que faltan y comprueba lo que descarga."""
+
+    def _inventory(self, run):
+        import argparse
+        import ugr
+        return _quiet(ugr.cmd_inventory, argparse.Namespace(run=str(run), folder=None, doc_types=None, only=None, limit=None, max_pages=40))
+
+    def test_asks_for_each_missing_page(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = _run_dir(td)
+            code, out = self._inventory(run)
+            self.assertEqual((code, out["status"]), (C.EXIT_NEED_CALL, "NEED_MCP_CALL"))
+            self.assertEqual(out["next_call"]["tool"], "get_plan_sheets")
+            self.assertEqual(out["next_call"]["args"], {"municipality_id": 3556, "limit": 25, "offset": 0})
+            page = {"municipality_id": 3556, "total": 30, "limit": 25, "offset": 0, "distribution": None, "sheets": [_fake_sheet(i) for i in range(25)]}
+            # el agente guarda la respuesta tal cual; a veces llega con el envoltorio MCP
+            C.atomic_write_json(out["next_call"]["save_response_to"], {"content": [{"type": "text", "text": json.dumps(page)}]})
+            code, out = self._inventory(run)
+            self.assertEqual((code, out["read"], out["next_call"]["args"]["offset"]), (C.EXIT_NEED_CALL, 25, 25))
+
+    def test_download_must_match_the_backend_hash(self):
+        import ugr_common
+        with tempfile.TemporaryDirectory() as td:
+            run = _run_dir(td)
+            page = {"municipality_id": 3556, "total": 1, "limit": 25, "offset": 0, "distribution": None, "sheets": [_fake_sheet(1)]}
+            C.atomic_write_json(B.pages_dir(run) / "p00000.json", page)
+            real = ugr_common.http_download
+
+            def fake(url, dest, headers=None, timeout=600):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"otro fichero")
+                return 200
+            ugr_common.http_download = fake
+            try:
+                code, out = self._inventory(run)
+            finally:
+                ugr_common.http_download = real
+            self.assertEqual(code, C.EXIT_NOTHING)
+            self.assertIn("content_hash", out["download_problems"][0]["problem"])
+            self.assertEqual(out["refetch_calls"][0]["args"]["offset"], 0)
+            self.assertFalse(list((run / "raw").glob("*.pdf")))                      # no se trabaja sobre un fichero que no es el del backend
+            self.assertEqual(C.read_json(B.pages_dir(run) / "p00000.json")["sheets"][0]["download_url"], "<redacted>")
+
+    def test_listing_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = _run_dir(td)
+            self.assertEqual(B.next_offset(B.load_plan_sheets(run)), 0)
+            C.atomic_write_json(B.pages_dir(run) / "p00025.json", {"total": 30, "offset": 25, "sheets": [_fake_sheet(i) for i in range(25, 30)]})
+            self.assertEqual(B.next_offset(B.load_plan_sheets(run)), 0)                # falta la primera página
+            C.atomic_write_json(B.pages_dir(run) / "p00000.json", {"total": 30, "offset": 0, "sheets": [_fake_sheet(i) for i in range(25)]})
+            state = B.load_plan_sheets(run)
+            self.assertEqual((B.next_offset(state), len(state["sheets"])), (None, 30))
+        self.assertEqual(set(C.load_config()["backend"]["sheet_doc_types"]), {"urban_plan", "management_plan", "classification_plan", "height", "heritage"})
+        self.assertEqual(B.sheet_categories(_fake_sheet(1, other_categories=["height"])), ["urban_plan", "height"])
 
 
 class EndToEndTests(unittest.TestCase):
@@ -195,6 +264,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(all(isinstance(p["pixel_x"], int) and p["label"].startswith("auto:") for p in a["points"]))
         self.assertLess(a["backend_fit"]["three_param_max_paper_mm"], 1.0)
         self.assertFalse(a["use_affine"])
+        gap = np.abs(np.array(a["expected_corners_lonlat"]) - np.array(a["corners_lonlat"])).max()
+        self.assertLess(gap, 1e-5)                                 # el ajuste del backend deja el marco donde lo puso el plugin
 
     def test_wrong_printed_scale_is_not_accepted(self):
         # la hoja está a 1:1000 pero «el cajetín» dice 1:1100: no puede salir ACCEPTED con una escala que no cuadra
@@ -204,68 +275,132 @@ class EndToEndTests(unittest.TestCase):
 
 
 
-class SubmitRulesTests(unittest.TestCase):
-    """Reglas de envío con el backend simulado: nunca se pisa a una persona y el simulacro no envía."""
+class SubmitFlowTests(unittest.TestCase):
+    """El envío va por submit_sheet_anchors: el script prepara las llamadas y comprueba las respuestas."""
 
-    def _run(self, existing_anchors, live=False, in_grid=False, replace=False):
+    CORNERS = [[1.5, 39.0], [1.51, 39.0], [1.51, 38.99], [1.5, 38.99]]
+
+    def _run(self, td, n=1, placements=None, use_affine=False, route="georeferenced_page"):
+        run = _run_dir(td)
+        sheets, verdicts = [], []
+        for i in range(1, n + 1):
+            sid, doc = f"h{i}", f"00000000-0000-0000-0000-{i:012d}"
+            sheets.append({"sheet_id": sid, "is_map": True, "normative_document_id": doc, "sha256": f"{i:064x}", "backend_route": route,
+                           "placements": placements or [], "page_number": 1})
+            C.atomic_write_json(run / "anchors" / f"{sid}.json", {
+                "sheet_id": sid, "normative_document_id": doc, "page": 1, "use_affine": use_affine, "within_backend_tolerance": True,
+                "method": "reference_match", "map_scale_denominator": 1000, "map_frame": {"x_min": 0, "y_min": 0, "x_max": 100, "y_max": 100},
+                "points": [{"pixel_x": 10 * k, "pixel_y": 10 * k, "lat": 39.0, "lon": 1.5, "label": f"auto:reference_match:{k}"} for k in range(1, 10)],
+                "expected_corners_lonlat": self.CORNERS, "corners_lonlat": self.CORNERS})
+            verdicts.append({"sheet_id": sid, "status": "ACCEPTED", "reasons": [], "checks": {}})
+        C.save_sheets(run, sheets)
+        C.atomic_write_json(run / "validation.json", {"sheets": verdicts})
+        return run
+
+    def _submit(self, run, live=False, replace=False):
         import argparse
-        import contextlib
-        import io
         import ugr
-        sent = []
-        payload = {"sheet_id": "h1", "normative_document_id": "doc-1", "page": 1, "use_affine": False, "within_backend_tolerance": True,
-                   "points": [{"pixel_x": 10 * i, "pixel_y": 10 * i, "lat": 39.0, "lon": 1.5, "label": f"auto:reference_match:{i}"} for i in range(1, 5)],
-                   "map_frame": {"x_min": 0, "y_min": 0, "x_max": 100, "y_max": 100}, "map_scale_denominator": 1000,
-                   "corners_lonlat": [[1.5, 39.0], [1.51, 39.0], [1.51, 38.99], [1.5, 38.99]]}
+        return _quiet(ugr.cmd_submit, argparse.Namespace(run=str(run), live=live, replace_existing=replace))
 
-        class Resp:
-            status = 200
+    def _submitted(self, run):
+        import argparse
+        import ugr
+        return _quiet(ugr.cmd_submitted, argparse.Namespace(run=str(run)))
 
-            def json(self):
-                return {"corners": payload["corners_lonlat"], "confidence_tier": "anchored"}
+    def _answer(self, call, status, corners=None, **extra):
+        args = C.read_json(call["call_file"])["args"]
+        C.atomic_write_json(call["save_response_to"], {"municipality_id": args["municipality_id"], "dry_run": args["dry_run"], "sheets": [
+            {"normative_document_id": s["normative_document_id"], "page": s["page"], "status": status, "route": "georeferenced_page",
+             "corners": corners or self.CORNERS, **extra} for s in args["sheets"]]})
 
-        orig = (B.grid_distribution, B.page_state, B.submit_page, B.submit_grid)
-        cell = {"normative_document_id": "doc-1", "anchor_points": existing_anchors, "confidence_tier": "anchored" if existing_anchors else None}
-        B.grid_distribution = lambda mid: {"status": "CONFIRMED", "cells": {"doc-1": cell}} if in_grid else None
-        B.page_state = lambda mid, doc, page: {"anchors": existing_anchors, "corners": payload["corners_lonlat"]} if existing_anchors else None
-        B.submit_page = lambda mid, doc, page, p: sent.append(("page", doc)) or Resp()
-        B.submit_grid = lambda mid, doc, p: sent.append(("grid", doc)) or Resp()
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                run = Path(td)
-                C.atomic_write_json(run / "municipality.json", {"municipality_id": 3556, "ine": "07054", "name": "x"})
-                C.atomic_write_json(run / "anchors" / "h1.json", payload)
-                C.atomic_write_json(run / "validation.json", {"sheets": [{"sheet_id": "h1", "status": "ACCEPTED", "reasons": [], "checks": {}}]})
-                with contextlib.redirect_stdout(io.StringIO()):
-                    code = ugr.cmd_submit(argparse.Namespace(run=str(run), live=live, replace_existing=replace))
-                res = C.read_json(run / "submit.json")["results"][0]
-        finally:
-            B.grid_distribution, B.page_state, B.submit_page, B.submit_grid = orig
-        return code, res, sent
+    def test_call_follows_the_backend_contract(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td)
+            code, out = self._submit(run)
+            self.assertEqual((code, out["phase"], out["tool"]), (0, "dry", "submit_sheet_anchors"))
+            call = C.read_json(out["calls"][0]["call_file"])
+            self.assertEqual(set(call["args"]), {"municipality_id", "sheets", "dry_run", "replace_manual"})
+            self.assertTrue(call["args"]["dry_run"])
+            sheet = call["args"]["sheets"][0]
+            self.assertEqual(set(sheet), {"normative_document_id", "page", "content_hash", "points", "map_frame", "map_scale_denominator", "use_affine", "method"})
+            self.assertEqual((len(sheet["content_hash"]), len(sheet["points"]), set(sheet["points"][0])), (64, 9, {"pixel_x", "pixel_y", "lat", "lon"}))
 
-    def test_dry_run_sends_nothing(self):
-        code, res, sent = self._run([])
-        self.assertEqual((code, res["action"], res["route"], sent), (0, "WOULD_SUBMIT", "georeferenced_page", []))
+    def test_dry_run_then_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td)
+            with self.assertRaises(SystemExit) as early:                       # no hay envío real sin simulacro verificado
+                self._submit(run, live=True)
+            self.assertEqual(early.exception.code, C.EXIT_GATE)
+            _, out = self._submit(run)
+            self.assertEqual(self._submitted(run)[0], C.EXIT_NEED_CALL)       # la respuesta aún no está guardada
+            self._answer(out["calls"][0], "would_store")
+            code, res = self._submitted(run)
+            self.assertEqual((code, res["counts"], res["next"]), (0, {"WOULD_STORE": 1}, "ugr.py submit RUN --live"))
+            _, out = self._submit(run, live=True)
+            self.assertFalse(C.read_json(out["calls"][0]["call_file"])["args"]["dry_run"])
+            self._answer(out["calls"][0], "stored")
+            code, res = self._submitted(run)
+            self.assertEqual((code, res["counts"]), (0, {"STORED": 1}))
 
-    def test_live_page_route_is_verified(self):
-        code, res, sent = self._run([], live=True)
-        self.assertEqual((code, res["action"], sent), (0, "SUBMITTED", [("page", "doc-1")]))
-        self.assertTrue(res["verify"]["ok"])
+    def test_refusal_and_wrong_corners_are_not_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td)
+            _, out = self._submit(run)
+            self._answer(out["calls"][0], "would_store", corners=[[1.6, 39.0], [1.61, 39.0], [1.61, 38.99], [1.6, 38.99]])
+            code, res = self._submitted(run)
+            self.assertEqual((code, res["problems"][0]["verify"]["ok"]), (C.EXIT_GATE, False))
+            code, out = self._submit(run, live=True)                            # nada superó el simulacro: no hay qué enviar
+            self.assertEqual((code, out["counts"], out["calls"]), (C.EXIT_NOTHING, {"SKIP_NOT_CLEARED_IN_DRY_RUN": 1}, []))
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td)
+            _, out = self._submit(run)
+            self._answer(out["calls"][0], "would_store")
+            self._submitted(run)
+            _, out = self._submit(run, live=True)
+            self._answer(out["calls"][0], "refused", error={"code": "residual_too_high", "message": "7.2 mm"})
+            code, res = self._submitted(run)
+            self.assertEqual((code, res["problems"][0]["error"]["code"]), (C.EXIT_PERSIST, "residual_too_high"))
 
-    def test_human_anchors_are_never_replaced(self):
-        human = [{"pixel_x": 1, "pixel_y": 2, "lat": 39.0, "lon": 1.5, "label": "A"}] * 4
-        for in_grid in (False, True):
-            code, res, sent = self._run(human, live=True, in_grid=in_grid)
-            self.assertEqual((res["action"], sent), ("SKIP_ANCHORED_BY_PERSON", []))
+    def test_existing_placements_decide_before_anything_is_sent(self):
+        manual = [{"page": 1, "state": "anchored", "source": "manual", "anchor_count": 4}]
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td, placements=manual)
+            code, out = self._submit(run)
+            self.assertEqual((code, out["counts"], out["calls"]), (C.EXIT_NOTHING, {"SKIP_ANCHORED_BY_PERSON": 1}, []))
+            code, out = self._submit(run, replace=True)                        # solo si la persona lo pide
+            self.assertTrue(C.read_json(out["calls"][0]["call_file"])["args"]["replace_manual"])
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td, placements=[{"page": 1, "state": "anchored", "source": "auto", "anchor_count": 9}])
+            self.assertEqual(self._submit(run)[1]["counts"], {"SEND": 1})      # lo propio se puede rehacer
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td, placements=[{"page": 1, "state": "grid_bridge", "source": "manual", "anchor_count": 0}], route="height_document")
+            self.assertEqual(self._submit(run)[1]["counts"], {"SKIP_FOLLOWS_GRID": 1})
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td, use_affine=True, route="anchored_grid")
+            self.assertEqual(self._submit(run)[1]["counts"], {"SKIP_ROUTE_NEEDS_ROTATION": 1})
 
-    def test_own_anchors_can_be_refreshed(self):
-        own = [{"pixel_x": 1, "pixel_y": 2, "lat": 39.0, "lon": 1.5, "label": "auto:reference_match:1"}] * 4
-        code, res, sent = self._run(own, live=True)
-        self.assertEqual(res["action"], "SUBMITTED")
+    def test_ten_sheets_per_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run(td, n=23)
+            _, out = self._submit(run)
+            self.assertEqual([c["sheets"] for c in out["calls"]], [10, 10, 3])
 
-    def test_grid_route_when_document_is_in_confirmed_grid(self):
-        code, res, sent = self._run([], live=True, in_grid=True)
-        self.assertEqual((res["route"], sent), ("anchored_grid", [("grid", "doc-1")]))
+
+class PackagingTests(unittest.TestCase):
+    """La versión es una sola: plugin.json, marketplace.json y la entrada del changelog."""
+
+    def test_versions_agree(self):
+        root = Path(__file__).resolve().parents[3]
+        manifest = root / ".claude-plugin" / "plugin.json"
+        if not manifest.exists():
+            self.skipTest("skill instalada suelta, sin manifiesto de plugin")
+        plugin = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertRegex(plugin["version"], r"^\d+\.\d+\.\d+$")
+        market = json.loads((root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        versions = [p["version"] for p in market["plugins"] if p["name"] == plugin["name"]]
+        self.assertEqual(versions, [plugin["version"]])
+        if (root / "CHANGELOG.md").exists():
+            self.assertIn(f"## [{plugin['version']}]", (root / "CHANGELOG.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

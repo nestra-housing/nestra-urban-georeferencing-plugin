@@ -141,6 +141,7 @@ def build_anchors(sol: dict, sheet: dict, g: dict) -> dict:
     mm3 = geo.paper_mm(r3, abs(B3[0, 0]))
     Ba = geo.fit_affine(P, Ub)
     mma = geo.paper_mm(float(geo.residuals(Ba, P, Ub).max()), abs(B3[0, 0]))
+    FC = np.array([[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]], float)   # marco: TL, TR, BR, BL
     nominal = int(sol["nominal_denominator"])
     label = "auto:" + sol["method"]
     return {
@@ -150,8 +151,11 @@ def build_anchors(sol: dict, sheet: dict, g: dict) -> dict:
         "map_frame": {"x_min": fx0, "y_min": fy0, "x_max": fx1, "y_max": fy1},
         "map_scale_denominator": nominal,
         "use_affine": bool(mm3 > g["affine_above_paper_mm"]),
-        "backend_fit": {"crs": f"EPSG:{25800 + bz}", "three_param_max_paper_mm": mm3, "affine_max_paper_mm": mma,
-                        "implied_scale_denominator": abs(B3[0, 0]) / geo.PT_MM * 1000.0},
+        "backend_fit": {"crs": f"EPSG:{25800 + bz}", "three_param_max_paper_mm": float(mm3), "affine_max_paper_mm": float(mma),
+                        "implied_scale_denominator": float(abs(B3[0, 0]) / geo.PT_MM * 1000.0),
+                        "e0": float(B3[0, 2]), "n0": float(B3[1, 2]), "m_per_pt": float(abs(B3[0, 0]))},
+        "expected_corners_lonlat": [[round(float(a), 8), round(float(b), 8)] for a, b in
+                                    zip(*geo.utm_to_geo(*geo.apply(Ba if mm3 > g["affine_above_paper_mm"] else B3, FC).T, bz))],
         "corners_lonlat": [[round(float(a), 8), round(float(b), 8)] for a, b in
                            zip(*geo.utm_to_geo(*geo.apply(A, np.array([[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]], float)).T, zone))],
     }

@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Nestra · georreferenciador de planos urbanísticos (CLI única).
 
+Los scripts no hablan con el backend: preparan las llamadas MCP y comprueban las respuestas
+que guarda el agente. Exit 11 = falta una llamada MCP (el JSON dice cuál y dónde guardarla).
+
   ugr.py preflight [--network]
   ugr.py init --municipality-id ID --ine 07054 --name "Santa Eulària des Riu" --workdir W
-  ugr.py inventory RUN (--backend | --from-json F | --folder DIR [--match-backend]) [--only REGEX] [--limit N]
+  ugr.py inventory RUN [--doc-types t1,t2]      hojas = respuestas de get_plan_sheets en RUN/mcp/plan_sheets/
+  ugr.py inventory RUN --folder DIR             pruebas en local
   ugr.py inspect-merge RUN
   ugr.py reference RUN [--catastro-zip Z | --geojson G] [--catastro-code C]
   ugr.py solve RUN [--only IDS] [--jobs N] [--force]
   ugr.py validate RUN
   ugr.py review-merge RUN
   ugr.py anchors RUN
-  ugr.py submit RUN [--live] [--replace-existing]
+  ugr.py submit RUN [--live] [--replace-existing]   prepara las llamadas a submit_sheet_anchors
+  ugr.py submitted RUN                              comprueba las respuestas guardadas
   ugr.py report RUN
   ugr.py status RUN
 """
@@ -50,16 +55,16 @@ def _deps() -> dict:
 def cmd_preflight(a) -> int:
     d = _deps()
     missing = [k for k in ("numpy", "cv2", "pdfinfo", "pdftoppm", "pdftotext") if not d[k]]
-    res = {"dependencies": d, "missing_required": missing, "token_present": bool(C.load_token()), "api_base": C.api_base(),
-           "notes": []}
+    res = {"dependencies": d, "missing_required": missing, "notes": [],
+           "mcp_tools_required": ["search_municipalities", "get_plan_sheets", "submit_sheet_anchors"]}
     if not d["tesseract"]:
         res["notes"].append("sin tesseract: la escala de los cajetines sin capa de texto la leerá el subagente ugr-sheet-inspector")
     if not d["pyproj"]:
         res["notes"].append("sin pyproj: ED50 -> ETRS89 por Helmert del IGN (~1,5 m); suficiente para decidir el datum")
-    if a.network:
+    if a.network:  # solo descargas: PDF por URL firmada (GCS) y parcelario del Catastro
         import ugr_reference as R
         net = {}
-        for name, url in (("backend", C.api_base() + "/openapi.json"), ("catastro", R.ATOM_PROVINCE.format(p="07"))):
+        for name, url in (("gcs_downloads", "https://storage.googleapis.com/"), ("catastro", R.ATOM_PROVINCE.format(p="07"))):
             try:
                 net[name] = C.http_request(url, timeout=25).status
             except Exception as e:  # proxy, DNS, lista de dominios permitidos
@@ -138,42 +143,58 @@ def cmd_inventory(a) -> int:
     import ugr_backend as B
     run, cfg = Path(a.run), C.load_config()
     muni = C.read_json(run / "municipality.json")
-    items: list[dict] = []          # {pdf, base}
-    backend_docs = None
-    if a.backend or a.from_json or a.match_backend:
-        if a.from_json:
-            backend_docs = B.flatten_documents(C.read_json(a.from_json))
-        else:
-            if not muni.get("municipality_id"):
-                C.die("el RUN no tiene municipality_id del backend")
-            backend_docs = B.list_documents(muni["municipality_id"])
-        C.atomic_write_json(run / "backend_documents.json", C.scrub_signed({"fetched_at": C.utcnow_iso(), "documents": backend_docs}))
-    if a.folder:
-        by_hash = {d["content_hash"]: d for d in (backend_docs or []) if d.get("content_hash")}
+    items: list[dict] = []          # {pdf, base, why?}
+    types = sorted(set(a.doc_types.split(","))) if a.doc_types else None
+    state = B.load_plan_sheets(run)
+    problems: list[dict] = []
+    if not a.folder:
+        if not muni.get("municipality_id"):
+            C.die("el RUN no tiene municipality_id del backend")
+        off = B.next_offset(state)
+        if off is not None:  # falta leer hojas del backend: esa llamada la hace el agente por MCP
+            out = {"status": "NEED_MCP_CALL", "read": len(state["sheets"]), "total": state["total"], "unreadable_files": state["unreadable"],
+                   "next_call": B.list_call(run, muni["municipality_id"], off, types)}
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return C.EXIT_NEED_CALL
+        for d in state["sheets"]:
+            doc = str(d["normative_document_id"])
+            base = {"sheet_id": C.safe_name(Path(d.get("filename") or doc).stem), "filename": d.get("filename") or doc, "source": "backend",
+                    "normative_document_id": doc, "doc_type": d.get("doc_type"), "categories": B.sheet_categories(d),
+                    "backend_route": d.get("route"), "placements": d.get("placements") or []}
+            dest = run / "raw" / f"{doc}.pdf"
+            why = None
+            if not dest.exists():
+                url = d.get("download_url") or ""
+                if not url.startswith("http"):
+                    why = "sin URL de descarga válida"
+                else:
+                    try:
+                        st = C.http_download(url, dest)
+                    except Exception as e:  # URL mal copiada, red, proxy
+                        st = f"{type(e).__name__}"
+                    if st != 200:
+                        why = f"descarga rechazada ({st}): URL caducada o mal copiada"
+            if why is None:
+                sha = C.sha256_file(dest)
+                if d.get("content_hash") and sha != str(d["content_hash"]).lower():
+                    os.replace(dest, dest.with_suffix(".mismatch"))
+                    why = "el fichero descargado no tiene el content_hash del backend"
+            if why:
+                problems.append({"filename": base["filename"], "normative_document_id": doc, "problem": why})
+                items.append({"pdf": None, "base": base, "why": why})
+                continue
+            items.append({"pdf": dest, "base": {**base, "path": str(dest), "sha256": sha}})
+        for f in B.pages_dir(run).glob("*.json"):  # las URL firmadas no se quedan en disco
+            C.atomic_write_json(f, C.scrub_signed(C.read_json(f)))
+    else:  # pruebas en local: PDF de una carpeta, casados por sha256 si ya se leyó el backend
+        by_hash = {str(d.get("content_hash") or "").lower(): d for d in state["sheets"] if d.get("content_hash")}
         for p in sorted(Path(a.folder).rglob("*.pdf")):
             sha = C.sha256_file(p)
             d = by_hash.get(sha)
-            items.append({"pdf": p, "base": {"sheet_id": C.safe_name(p.stem), "filename": p.name, "source": "folder", "path": str(p),
-                                             "sha256": sha, "normative_document_id": d["id"] if d else None,
-                                             "doc_type": d["doc_type"] if d else None}})
-    else:
-        types = set(a.doc_types.split(",")) if a.doc_types else set(cfg["backend"]["sheet_doc_types"])
-        for d in backend_docs or []:
-            if d.get("doc_type") not in types and not (set(d.get("other_categories") or []) & types):
-                continue
-            dest = run / "raw" / f"{d['id']}.pdf"
-            if not dest.exists():
-                if not d.get("url"):
-                    items.append({"pdf": None, "base": {"sheet_id": C.safe_name(Path(d["filename"]).stem), "filename": d["filename"],
-                                                        "source": "backend", "normative_document_id": d["id"], "doc_type": d["doc_type"]}})
-                    continue
-                st = C.http_download(d["url"], dest)
-                if st != 200:
-                    C.log(f"no se pudo descargar {d['filename']} (HTTP {st})")
-                    continue
-            items.append({"pdf": dest, "base": {"sheet_id": C.safe_name(Path(d["filename"]).stem), "filename": d["filename"], "source": "backend",
-                                                "path": str(dest), "sha256": C.sha256_file(dest), "normative_document_id": d["id"],
-                                                "doc_type": d["doc_type"]}})
+            items.append({"pdf": p, "base": {"sheet_id": C.safe_name(p.stem), "filename": p.name, "source": "folder", "path": str(p), "sha256": sha,
+                                             "normative_document_id": str(d["normative_document_id"]) if d else None,
+                                             "doc_type": d.get("doc_type") if d else None, "categories": B.sheet_categories(d) if d else [],
+                                             "backend_route": d.get("route") if d else None, "placements": (d.get("placements") or []) if d else []}})
     if a.only:
         rx = re.compile(a.only, re.I)
         items = [i for i in items if rx.search(i["base"]["filename"])]
@@ -182,7 +203,7 @@ def cmd_inventory(a) -> int:
     sheets, seen = [], set()
     for it in items:
         if it["pdf"] is None:
-            sheets.append({**it["base"], "is_map": False, "skip_reason": "sin URL de descarga en la respuesta del backend"})
+            sheets.append({**it["base"], "is_map": False, "skip_reason": it.get("why") or "sin fichero"})
             continue
         import ugr_pdf as P
         try:
@@ -220,9 +241,18 @@ def cmd_inventory(a) -> int:
                                              "page": s["page"], "dpi": s["dpi"], "frame_px": s["frame_px"], "reasons": s["needs_inspection"]}
                                             for s in pend[i:i + 8]]})
         batches.append(str(bp))
-    summary = {"documents": len(items), "sheets": len(sheets), "maps": len(maps), "skipped": len(sheets) - len(maps),
-               "needs_inspection": len(pend), "inspect_batches": batches,
+    refetch = []
+    if problems:  # las páginas del listado que hay que volver a pedir (URL caducadas o mal copiadas)
+        order = [str(d["normative_document_id"]) for d in state["sheets"]]
+        offs = sorted({order.index(pr["normative_document_id"]) // B.PAGE_SIZE * B.PAGE_SIZE for pr in problems})
+        refetch = [B.list_call(run, muni["municipality_id"], o, types) for o in offs]
+    summary = {"source": "folder" if a.folder else "backend", "plan_doc_types": types or cfg["backend"]["sheet_doc_types"],
+               "backend_total": state["total"], "distribution": state["distribution"],
+               "documents": len(items), "sheets": len(sheets), "maps": len(maps), "skipped": len(sheets) - len(maps),
+               "needs_inspection": len(pend), "inspect_batches": batches, "download_problems": problems, "refetch_calls": refetch,
                "without_backend_document": sum(1 for s in maps if not s.get("normative_document_id"))}
+    if not a.folder and not items:
+        summary["status"] = "NO_PLAN_DOCUMENTS_IN_BACKEND"   # hay que subirlos al backend antes; el plugin no sube documentos
     C.update_manifest(run, "inventory", summary)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return C.EXIT_OK if maps else C.EXIT_NOTHING
@@ -441,7 +471,7 @@ def cmd_anchors(a) -> int:
         sol = C.read_json(run / "solutions" / f"{s['sheet_id']}.json")
         p = V.build_anchors(sol, s, g)
         p.update({"normative_document_id": s.get("normative_document_id"), "page": s["page_number"], "method": sol["method"],
-                  "doc_type": s.get("doc_type")})
+                  "doc_type": s.get("doc_type"), "categories": s.get("categories") or ([s["doc_type"]] if s.get("doc_type") else [])})
         limit = g["backend_tolerance_paper_mm"] * g["backend_safety"]
         worst = p["backend_fit"]["affine_max_paper_mm"] if p["use_affine"] else p["backend_fit"]["three_param_max_paper_mm"]
         p["within_backend_tolerance"] = bool(worst <= limit)
@@ -464,8 +494,9 @@ def _corner_gap_m(ours: list, theirs: list) -> float:
 
 
 def cmd_submit(a) -> int:
+    """Prepara las llamadas a submit_sheet_anchors. No envía nada: las llamadas las hace el agente por MCP."""
     import ugr_backend as B
-    run, cfg = Path(a.run), C.load_config()
+    run = Path(a.run)
     muni = C.read_json(run / "municipality.json")
     mid = muni.get("municipality_id")
     if not mid:
@@ -474,64 +505,109 @@ def cmd_submit(a) -> int:
     if not payloads:
         C.die("no hay anclas (ejecuta validate y anchors)", C.EXIT_NOTHING)
     val = {v["sheet_id"]: v for v in C.read_json(run / "validation.json")["sheets"]}
-    grid = B.grid_distribution(mid)
-    prev = {r["sheet_id"]: r for r in (C.read_json(run / "submit.json", {}) or {}).get("results", [])}
-    results, tol = [], cfg["backend"]["verify_tolerance_m"]
+    sheets = {s["sheet_id"]: s for s in C.load_sheets(run)}
+    prev = C.read_json(run / "submit.json", {}) or {}
+    dry_results = {r["sheet_id"]: r for r in (prev.get("dry") or {}).get("results", [])}
+    if a.live and not dry_results:
+        C.die("antes del envío real hace falta el simulacro verificado: `submit RUN`, las llamadas y `submitted RUN`", C.EXIT_GATE)
+    planned, to_send = [], []
     for p in payloads:
-        sid, doc = p["sheet_id"], p.get("normative_document_id")
-        r = {"sheet_id": sid, "normative_document_id": doc, "page": p["page"]}
+        sid, s = p["sheet_id"], sheets.get(p["sheet_id"], {})
+        r = {"sheet_id": sid, "normative_document_id": p.get("normative_document_id"), "page": p["page"], "expected_route": s.get("backend_route")}
+        placed = B.placement_for(s, p["page"])
         if val.get(sid, {}).get("status") != "ACCEPTED":
             r["action"] = "SKIP_NOT_ACCEPTED"
-        elif not doc:
+        elif not p.get("normative_document_id"):
             r["action"] = "SKIP_NO_BACKEND_DOCUMENT"
         elif not p["within_backend_tolerance"]:
             r["action"] = "SKIP_BACKEND_TOLERANCE"
+        elif placed and placed.get("state") == "grid_bridge":
+            r["action"] = "SKIP_FOLLOWS_GRID"           # la altura de esa hoja la coloca la rejilla
+        elif placed and placed.get("source") == "manual" and not a.replace_existing:
+            r["action"] = "SKIP_ANCHORED_BY_PERSON"     # nunca se pisa un anclaje hecho a mano
+        elif p["use_affine"] and s.get("backend_route") not in (None, "georeferenced_page"):
+            r["action"] = "SKIP_ROUTE_NEEDS_ROTATION"   # rejilla y alturas ajustan sin giro
+        elif a.live and not (dry_results.get(sid, {}).get("action") == "WOULD_STORE" and dry_results[sid].get("verify", {}).get("ok")):
+            r["action"] = "SKIP_NOT_CLEARED_IN_DRY_RUN"  # el simulacro la rechazó o no cuadró
         else:
-            cell = (grid or {}).get("cells", {}).get(doc)
-            in_grid = bool(cell) and str((grid or {}).get("status", "")).upper() == "CONFIRMED" and p["page"] == 1
-            r["route"] = "anchored_grid" if in_grid else "georeferenced_page"
-            ours_before = prev.get(sid, {}).get("action") == "SUBMITTED"
-            if in_grid:
-                existing = cell.get("anchor_points") or []
-                r["existing"] = {"anchors": len(existing), "tier": cell.get("confidence_tier")}
-                human = bool(existing) and not ours_before
-                if p["use_affine"]:
-                    r["action"] = "SKIP_GRID_NEEDS_ROTATION"   # la rejilla ajusta sin giro
-            else:
-                st = B.page_state(mid, doc, p["page"])
-                existing = (st or {}).get("anchors") or []
-                r["existing"] = {"anchors": len(existing)}
-                human = bool(existing) and not all(str(x.get("label") or "").startswith("auto:") for x in existing)
-                if st and st.get("corners"):
-                    r["existing"]["corner_gap_m"] = round(_corner_gap_m(p["corners_lonlat"], st["corners"]), 2)
-            if "action" not in r:
-                if human and not a.replace_existing:
-                    r["action"] = "SKIP_ANCHORED_BY_PERSON"   # nunca se pisa un anclaje hecho a mano
-                elif not a.live:
-                    r["action"] = "WOULD_SUBMIT"
-                else:
-                    resp = B.submit_grid(mid, doc, p) if in_grid else B.submit_page(mid, doc, p["page"], p)
-                    r["http"] = resp.status
-                    if resp.status in (200, 201):
-                        body = C.scrub_signed(resp.json())
-                        r["action"] = "SUBMITTED"
-                        r["response"] = {k: body.get(k) for k in ("transform", "confidence_tier", "implied_scale_denominator", "corners", "propagation") if k in body}
-                        if not in_grid and body.get("corners"):
-                            gap = _corner_gap_m(p["corners_lonlat"], body["corners"])
-                            r["verify"] = {"corner_gap_m": round(gap, 2), "ok": gap <= tol}
-                    else:
-                        r["action"] = "FAILED"
-                        r["error"] = resp.body[:400].decode("utf-8", "replace")
-        results.append(r)
-        C.event(run, "submit", **{k: r.get(k) for k in ("sheet_id", "action", "route", "http")})
+            r["action"] = "SEND"
+            to_send.append((sid, B.sheet_args(p, s.get("sha256") or "")))
+        if placed:
+            r["existing"] = {k: placed.get(k) for k in ("state", "source", "method", "anchor_count")}
+        planned.append(r)
+    calls = B.submit_calls(run, mid, [x[1] for x in to_send], dry_run=not a.live, replace_manual=bool(a.replace_existing))
+    ids = [x[0] for x in to_send]
+    for i, c in enumerate(calls):
+        c["sheet_ids"] = ids[i * B.MAX_SHEETS_PER_CALL:(i + 1) * B.MAX_SHEETS_PER_CALL]
+        C.atomic_write_json(c["call_file"], {"tool": c["tool"], "args": c["args"]})
+    phase = "live" if a.live else "dry"
+    C.atomic_write_json(run / "submit.json", {"phase": phase, "prepared_at": C.utcnow_iso(), "replace_manual": bool(a.replace_existing), "planned": planned,
+                                              "calls": [{k: c[k] for k in ("call_file", "save_response_to", "sheet_ids")} for c in calls],
+                                              "results": None, "dry": prev.get("dry") if a.live else None})
+    counts: dict = {}
+    for r in planned:
+        counts[r["action"]] = counts.get(r["action"], 0) + 1
+    C.update_manifest(run, "submit_prepare", {"phase": phase, "counts": counts})
+    print(json.dumps({"phase": phase, "counts": counts, "tool": B.TOOL_SUBMIT,
+                      "calls": [{"call_file": c["call_file"], "save_response_to": c["save_response_to"], "sheets": len(c["sheet_ids"])} for c in calls],
+                      "then": "ugr.py submitted RUN"}, ensure_ascii=False, indent=2))
+    return C.EXIT_OK if calls else C.EXIT_NOTHING
+
+
+def cmd_submitted(a) -> int:
+    """Comprueba las respuestas de submit_sheet_anchors que guardó el agente."""
+    import ugr_backend as B
+    run, cfg = Path(a.run), C.load_config()
+    C.require(run / "submit.json", "submit.json (ejecuta `ugr.py submit`)")
+    sub = C.read_json(run / "submit.json")
+    payloads = {p["sheet_id"]: p for p in (C.read_json(f) for f in (run / "anchors").glob("*.json"))}
+    tol = cfg["backend"]["verify_tolerance_m"]
+    live = sub["phase"] == "live"
+    want, done = ("stored", "STORED") if live else ("would_store", "WOULD_STORE")
+    results = [dict(r) for r in sub["planned"] if r["action"] != "SEND"]
+    pending = []
+    for call in sub["calls"]:
+        res = B.read_submit_response(call["save_response_to"])
+        if res is None:
+            pending.append({"tool": B.TOOL_SUBMIT, "call_file": call["call_file"], "save_response_to": call["save_response_to"]})
+            continue
+        by_key = {(str(x.get("normative_document_id")), int(x.get("page") or 1)): x for x in res if isinstance(x, dict)}
+        for sid in call["sheet_ids"]:
+            p = payloads[sid]
+            x = by_key.get((str(p["normative_document_id"]), int(p["page"])))
+            r = {"sheet_id": sid, "normative_document_id": p["normative_document_id"], "page": p["page"]}
+            if x is None:
+                r["action"] = "NO_RESULT"
+            elif x.get("status") == "refused":
+                r.update({"action": "REFUSED", "route": x.get("route"), "error": x.get("error")})
+            elif x.get("status") != want:
+                r.update({"action": "UNEXPECTED_STATUS", "status": x.get("status")})
+            else:  # mismo ajuste que el simulado aquí: las esquinas tienen que coincidir
+                gap = _corner_gap_m(p["expected_corners_lonlat"], x["corners"]) if x.get("corners") else None
+                r.update({"action": done, "route": x.get("route"), "fit": x.get("fit"), "previous": x.get("previous"),
+                          "confidence_tier": x.get("confidence_tier"), "propagated_sheets": x.get("propagated_sheets"),
+                          "verify": {"corner_gap_m": round(gap, 2) if gap is not None else None, "ok": gap is not None and gap <= tol}})
+            results.append(r)
+            C.event(run, "submit", **{k: r.get(k) for k in ("sheet_id", "action", "route")}, phase=sub["phase"])
+    if pending:
+        print(json.dumps({"status": "NEED_MCP_CALL", "pending_calls": pending}, ensure_ascii=False, indent=2))
+        return C.EXIT_NEED_CALL
+    sub["results"], sub["verified_at"] = results, C.utcnow_iso()
+    if not live:
+        sub["dry"] = {"verified_at": sub["verified_at"], "results": results}
+    C.atomic_write_json(run / "submit.json", sub)
     counts: dict = {}
     for r in results:
         counts[r["action"]] = counts.get(r["action"], 0) + 1
-    C.atomic_write_json(run / "submit.json", {"at": C.utcnow_iso(), "live": bool(a.live), "counts": counts, "results": results})
-    bad = [r for r in results if r["action"] == "FAILED" or (r.get("verify") and not r["verify"]["ok"])]
-    C.update_manifest(run, "submit", {"live": bool(a.live), "counts": counts}, gate=("persistence", not bad) if a.live else None)
-    print(json.dumps({"live": bool(a.live), "counts": counts, "problems": [r["sheet_id"] for r in bad]}, ensure_ascii=False, indent=2))
-    return C.EXIT_PERSIST if bad else C.EXIT_OK
+    bad = [r for r in results if r["action"] in ("REFUSED", "NO_RESULT", "UNEXPECTED_STATUS") or (r.get("verify") and not r["verify"]["ok"])]
+    good = [r for r in results if r["action"] == done and r["verify"]["ok"]]
+    C.update_manifest(run, "submit", {"phase": sub["phase"], "counts": counts}, gate=("persistence", not bad) if live else None)
+    print(json.dumps({"phase": sub["phase"], "counts": counts,
+                      "problems": [{"sheet_id": r["sheet_id"], "action": r["action"], "error": r.get("error"), "verify": r.get("verify")} for r in bad],
+                      "next": ("ugr.py report RUN" if live else "ugr.py submit RUN --live") if good else None}, ensure_ascii=False, indent=2))
+    if live:
+        return C.EXIT_PERSIST if bad else C.EXIT_OK
+    return C.EXIT_OK if good else C.EXIT_GATE
 
 
 # ----------------------------------------------------------------- report / status
@@ -540,10 +616,15 @@ def cmd_report(a) -> int:
     muni = C.read_json(run / "municipality.json")
     sheets = C.load_sheets(run)
     val = C.read_json(run / "validation.json", {"sheets": [], "counts": {}})
-    sub = C.read_json(run / "submit.json", {"results": [], "counts": {}, "live": False})
+    sub = C.read_json(run / "submit.json", {}) or {}
+    sub_results = sub.get("results") or sub.get("planned") or []
+    sub_counts: dict = {}
+    for r in sub_results:
+        sub_counts[r["action"]] = sub_counts.get(r["action"], 0) + 1
+    how = {"live": "envío real", "dry": "simulacro"}.get(sub.get("phase"), "sin enviar") + ("" if sub.get("results") is not None or not sub else ", sin verificar")
     sols = {s["sheet_id"]: C.read_json(run / "solutions" / f"{s['sheet_id']}.json") for s in sheets if s.get("is_map")}
     rows = []
-    subm = {r["sheet_id"]: r for r in sub["results"]}
+    subm = {r["sheet_id"]: r for r in sub_results}
     for v in val["sheets"]:
         sol = sols.get(v["sheet_id"]) or {}
         rows.append({"sheet_id": v["sheet_id"], "status": v["status"], "method": sol.get("method"),
@@ -551,12 +632,12 @@ def cmd_report(a) -> int:
                      "residual_mm": v["checks"].get("residual_max_paper_mm"), "reasons": [r["code"] for r in v["reasons"]],
                      "backend": subm.get(v["sheet_id"], {}).get("action")})
     summary = {"municipality": muni, "generated_at": C.utcnow_iso(), "sheets_total": len(sheets), "maps": len(sols),
-               "validation": val.get("counts"), "submit": {"live": sub.get("live"), "counts": sub.get("counts")}, "sheets": rows}
+               "validation": val.get("counts"), "submit": {"phase": sub.get("phase"), "counts": sub_counts}, "sheets": rows}
     C.atomic_write_json(run / "summary.json", summary)
     md = [f"# Georreferenciación · {muni['name']} ({muni['ine']})", "",
           f"- Planos: {len(sols)} de {len(sheets)} páginas · aceptados {val.get('counts', {}).get('ACCEPTED', 0)} · "
           f"a revisar {val.get('counts', {}).get('NEEDS_REVIEW', 0)} · rechazados {val.get('counts', {}).get('REJECTED', 0)}",
-          f"- Backend ({'envío real' if sub.get('live') else 'sin envío real'}): {json.dumps(sub.get('counts') or {}, ensure_ascii=False)}", "",
+          f"- Backend ({how}): {json.dumps(sub_counts, ensure_ascii=False)}", "",
           "| Hoja | Estado | Método | Escala ajustada | Residuo (mm papel) | Motivos | Backend |", "|---|---|---|---|---|---|---|"]
     for r in rows:
         res = f"{r['residual_mm']:.2f}" if isinstance(r["residual_mm"], (int, float)) else "–"
@@ -564,7 +645,7 @@ def cmd_report(a) -> int:
                   f"{', '.join(r['reasons']) or '–'} | {r['backend'] or '–'} |")
     C.atomic_write_text(run / "summary.md", "\n".join(md) + "\n")
     C.update_manifest(run, "report", {"rows": len(rows)})
-    print(json.dumps({"summary": str(run / "summary.md"), "validation": val.get("counts"), "submit": sub.get("counts")}, ensure_ascii=False, indent=2))
+    print(json.dumps({"summary": str(run / "summary.md"), "validation": val.get("counts"), "submit": {"phase": sub.get("phase"), "counts": sub_counts}}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -584,8 +665,7 @@ def main() -> int:
     p = sub.add_parser("preflight"); p.add_argument("--network", action="store_true"); p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser("init"); p.add_argument("--municipality-id", type=int); p.add_argument("--ine", required=True)
     p.add_argument("--name", required=True); p.add_argument("--workdir", default=os.environ.get("UGR_WORKDIR", "./ugr_work")); p.set_defaults(fn=cmd_init)
-    p = sub.add_parser("inventory"); p.add_argument("run"); p.add_argument("--backend", action="store_true"); p.add_argument("--from-json")
-    p.add_argument("--folder"); p.add_argument("--match-backend", action="store_true"); p.add_argument("--doc-types"); p.add_argument("--only")
+    p = sub.add_parser("inventory"); p.add_argument("run"); p.add_argument("--folder"); p.add_argument("--doc-types"); p.add_argument("--only")
     p.add_argument("--limit", type=int); p.add_argument("--max-pages", type=int, default=40); p.set_defaults(fn=cmd_inventory)
     p = sub.add_parser("inspect-merge"); p.add_argument("run"); p.set_defaults(fn=cmd_inspect_merge)
     p = sub.add_parser("reference"); p.add_argument("run"); p.add_argument("--catastro-zip"); p.add_argument("--geojson")
@@ -597,6 +677,7 @@ def main() -> int:
     p = sub.add_parser("anchors"); p.add_argument("run"); p.set_defaults(fn=cmd_anchors)
     p = sub.add_parser("submit"); p.add_argument("run"); p.add_argument("--live", action="store_true")
     p.add_argument("--replace-existing", action="store_true"); p.set_defaults(fn=cmd_submit)
+    p = sub.add_parser("submitted"); p.add_argument("run"); p.set_defaults(fn=cmd_submitted)
     p = sub.add_parser("report"); p.add_argument("run"); p.set_defaults(fn=cmd_report)
     p = sub.add_parser("status"); p.add_argument("run"); p.set_defaults(fn=cmd_status)
     a = ap.parse_args()

@@ -7,7 +7,7 @@
       "name": "nestra-urban-georeferencing",
       "source": "./",
       "description": "Coloca solas las hojas de planos de un municipio sobre el Catastro, valida cada colocación y envía las anclas al backend de Nestra.",
-      "version": "0.1.0"
+      "version": "0.3.0"
     }
   ]
 }

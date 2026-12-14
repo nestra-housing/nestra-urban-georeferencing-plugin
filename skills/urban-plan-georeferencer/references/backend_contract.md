@@ -1,26 +1,64 @@
-# Contrato con el backend de Nestra
+# Contrato con el backend de Nestra (MCP)
 
-Base: `NESTRA_API_BASE_URL` o `backend.base_url_default`. Token: Bearer de Firebase en `NESTRA_TOKEN` o en un fichero 0600 (`NESTRA_TOKEN_FILE`, por defecto `~/.config/nestra/token`); caduca en ~1 h. Nunca en el RUN ni en comandos.
+Todo lo que habla con el backend son tools del servidor MCP de Nestra, que llama el agente con la sesión del conector. Los scripts no tienen credenciales ni hacen llamadas autenticadas: preparan los argumentos y comprueban las respuestas. No hay vía REST ni token del backoffice.
 
-| Paso | Método y ruta |
+| Paso | Tool |
 |---|---|
-| Documentos | `GET /api/municipalities/{id}/normatives` → colecciones con `documents[]` (`id`, `filename`, `doc_type`, `content_hash`, URL firmada) |
-| Rejilla de planos | `GET /api/municipalities/{id}/urban-plan-grid-distribution` → `status`, `grid_cells[]` (`normative_document_id`, `anchor_points`, `confidence_tier`, `map_frame`) |
-| Anclar hoja de rejilla | `PUT /api/municipalities/{id}/urban-plan-grid-distribution/urban-plan-documents/{doc}/anchor-points` · `{points[≥4]{pixel_x, pixel_y, lat, lon}, map_frame{x_min,y_min,x_max,y_max}, is_map_frame_base}` |
-| Página anclada sola | `GET /api/municipalities/{id}/georeferenced-pages/{doc}?page=N` → `anchors[]` (con `label`), `corners`, `transform` |
-| Anclar página sola | `PUT /api/municipalities/{id}/georeferenced-pages/{doc}/anchor-points?page=N` · `{points[≥4]{pixel_x, pixel_y, lat, lon, label}, map_frame, map_scale_denominator, use_affine}` |
+| Resolver el municipio | `search_municipalities(q)` → `id`, nombre, `code` (INE) |
+| Listar las hojas y su estado | `get_plan_sheets(municipality_id, categories?, limit?, offset?)` |
+| Guardar anclas | `submit_sheet_anchors(municipality_id, sheets[1..10], dry_run?, replace_manual?)` |
 
-Por MCP (`nestra`): `search_municipalities(q)` para el id y el INE; `get_municipality_normative(municipality_id)` como alternativa para listar documentos (`inventory --from-json`). No hay todavía tools MCP para anclar: el envío va por REST.
+El contrato está en el backend: `core/schemas/sheet_anchoring.py` y `core/services/plan_layers/sheet_anchoring.py`.
 
-## Lo que hay que saber
-- **Espacio de píxeles**: `pixel_x`, `pixel_y` y `map_frame` son **puntos PDF enteros de la página tal como se ve** (giro aplicado), origen arriba a la izquierda. El plugin genera las anclas ya en enteros.
-- **Ajuste**: el backend ajusta por mínimos cuadrados en el UTM que deduce de la longitud media (Canarias 28; resto 29–31). Por defecto 3 parámetros (`E = E0 + s·x`, `N = N0 − s·y`), sin giro; `use_affine` (solo en páginas) ajusta 6. En páginas rechaza con 422 si el residuo en papel supera 5 mm. El plugin simula ese mismo ajuste antes de enviar.
-- **Dos rutas**: si el documento es una celda de una rejilla **confirmada**, va por la ruta de rejilla (y dispara la propagación a las vecinas); si no, por la de página. La rejilla no admite giro: una hoja que lo necesita no se envía por ahí (`SKIP_GRID_NEEDS_ROTATION`).
-- **`PUT` reemplaza** el ajuste anterior. Por eso `submit` lee antes el estado: si hay anclas que no son del plugin, no envía (`SKIP_ANCHORED_BY_PERSON`). En páginas reconoce las suyas por la etiqueta `auto:<método>:<n>`; en la rejilla no hay etiqueta, así que solo considera suyas las hojas que este mismo RUN envió.
-- **Verificación**: en páginas se comparan las esquinas del marco que devuelve el backend con las calculadas (≤ 1 m). En la rejilla se guarda el `confidence_tier` devuelto.
-- La imagen de la hoja la renderiza el backend en segundo plano tras el anclaje; el visor la recibe por `GET /api/municipalities/{id}/plan-layers`.
+## `get_plan_sheets`
+Devuelve `total`, `limit`, `offset`, `distribution` (estado de la rejilla, o `null`) y `sheets`. El plugin pide de 25 en 25.
 
-## Lo que el backend aún no distingue (pendiente de pedir)
-1. **Procedencia del anclaje**: no hay un campo que diga si un anclaje es automático o de una persona, ni un estado «propuesto / confirmado». Hoy el plugin lo marca con `label` (solo páginas). Con ese campo, las hojas `NEEDS_REVIEW` podrían enviarse como propuestas para que un operador las confirme en dos clics en vez de anclarlas desde cero.
-2. **Cola de trabajo**: no hay un `claim_next_municipality_georeferencing` como el del descargador de normativa; el municipio lo elige quien lanza la skill. Para todo el territorio hará falta la cola (con lease) y el reporte.
-3. **Giro en la rejilla**: `use_affine` solo existe en la ruta de página.
+| Campo de cada hoja | Para qué lo usa el plugin |
+|---|---|
+| `normative_document_id`, `filename` | Identificar la hoja |
+| `doc_type`, `other_categories`, `layer_categories` | Tipos del documento y capa del visor |
+| `content_hash` | sha256 del fichero subido: se comprueba tras descargar y se devuelve al anclar |
+| `download_url` | URL firmada (24 h), se descarga sin token; se borra del disco tras descargar |
+| `route` | Dónde guardaría hoy `submit_sheet_anchors` esa hoja: `anchored_grid`, `height_document` o `georeferenced_page` |
+| `placements` | Anclajes que ya tiene: `page` (desde 1), `state` (`anchored`, `propagated`, `grid_bridge`), `source` (`manual`, `auto`), `method`, `anchor_count` |
+
+Por defecto solo trae los cinco tipos que son hojas: `urban_plan`, `management_plan`, `classification_plan`, `height` y `heritage` (tipo principal o etiqueta secundaria). El plugin no sube ni recategoriza documentos.
+
+## `submit_sheet_anchors`
+Cada hoja lleva `normative_document_id`, `page` (desde 1 en todas las rutas), `content_hash`, `points` (de 4 a 12; el plugin envía 9), `map_frame`, `map_scale_denominator`, `use_affine` y `method` (`reference_match` o `grid_lattice`).
+
+- **Espacio de píxeles**: `pixel_x`, `pixel_y` y `map_frame` son puntos PDF enteros de la página tal como se ve (giro aplicado), origen arriba a la izquierda.
+- **La ruta la elige el backend**: una celda de la rejilla del municipio va a la rejilla (y mueve a sus vecinas); otro documento con categoría `height`, a alturas; el resto, a página suelta. Solo la página suelta admite `use_affine`.
+- **`dry_run`** valida, elige ruta y resuelve el ajuste sin guardar nada.
+- **Una hoja rechazada no para a las demás**: hay un resultado por hoja, en orden.
+
+Cada resultado trae `status` (`stored`, `would_store`, `refused`), `route`, `fit` (`crs`, `is_affine`, `meters_per_point`, `implied_scale_denominator`, `max_residual_meters`, `max_residual_paper_mm`), `corners` (lon/lat del marco: TL, TR, BR, BL), `previous`, y en la rejilla `confidence_tier` y `propagated_sheets`.
+
+| Rechazo (`error.code`) | Qué significa |
+|---|---|
+| `document_not_found` | El documento no es de ese municipio |
+| `content_hash_mismatch` | Las anclas se midieron sobre otro fichero |
+| `invalid_input` | Puntos o marco fuera de la página |
+| `route_has_no_rotation` | `use_affine` en rejilla o alturas |
+| `transform_unsolvable` | Puntos alineados o repetidos |
+| `residual_too_high` | Peor residuo por encima de 5 mm de papel: casi siempre una coordenada mal copiada |
+| `follows_grid` | La altura de esa hoja la coloca la rejilla |
+| `manual_anchoring_exists` | Hay un anclaje de una persona; solo se reemplaza con `replace_manual` |
+
+Error de toda la llamada: `MUNICIPALITY_NOT_FOUND`.
+
+## Procedencia
+El backend guarda quién ancló cada hoja. Lo que envía el plugin queda como `auto`, con su `method` y la cuenta del conector; lo anclado en el backoffice es `manual`. Un `auto` reemplaza a otro `auto`; a un `manual`, solo con `replace_manual`. Por eso `submit` salta las hojas con `source: manual` salvo `--replace-existing`.
+
+## Cómo comprueba el plugin
+1. **Descarga**: el sha256 del PDF tiene que ser el `content_hash`. Si no, la hoja no se procesa.
+2. **Antes de enviar**: `anchors` simula el ajuste del backend (3 parámetros en el UTM que deduce de la longitud media; afín si hace falta giro) y guarda las esquinas que deben salir.
+3. **Simulacro**: `submitted` exige `would_store` y que las esquinas devueltas coincidan con las simuladas (≤ 1 m).
+4. **Envío real**: solo las hojas que superaron el simulacro; `submitted` exige `stored` y las mismas esquinas.
+
+## Sin cola
+El municipio lo decide la persona que lanza la skill; las hojas son las que ese municipio tiene subidas. No hay cola ni reparto automático.
+
+## Lo que sigue sin existir
+- **Giro en la rejilla y en alturas**: una hoja que lo necesita se queda para una persona.
+- **Estado «propuesto»**: las hojas `NEEDS_REVIEW` no se envían; con la procedencia ya guardada, podrían enviarse como propuestas más adelante.
